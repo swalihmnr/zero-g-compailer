@@ -40,39 +40,89 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (!isOpen) return null;
 
     // Checks if a line is a comment in standard languages (//, #, /*, *, --)
+    // Note: Markdown headings with 2+ hashes (##, ###, ...) are NOT treated as comments.
     const isCommentLine = (line: string): boolean => {
+        if (/^\s*#{2,6}\s+/.test(line)) return false;
         return /^\s*(\/\/|#|\/\*|\*|--)/.test(line);
     };
 
-    // Parse questions while ignoring any commented questions
+    // Strip basic markdown bold/italic wrappers and closing block-comment tokens
+    const cleanTitle = (raw: string): string => {
+        return raw
+            .replace(/\*\/$/, '')
+            .replace(/^\*{1,2}(.+?)\*{1,2}$/, '$1')
+            .replace(/^_{1,2}(.+?)_{1,2}$/, '$1')
+            .trim();
+    };
+
+    // Checks if a line is a section divider (---) or a non-numbered markdown heading (## SECTION)
+    const isSectionBoundary = (line: string): boolean => {
+        const trimmed = line.trim();
+        if (/^([-*_])\1{2,}$/.test(trimmed)) return true; // ---, ***, ___
+        if (/^#{1,6}\s+/.test(trimmed)) return true; // # / ## / ### heading
+        return false;
+    };
+
+    // Parse questions while supporting Markdown headings (### 1. Title)
+    // and still ignoring commented questions (// 1. Title, # 1. Title)
     const handleParse = () => {
         setParseNotice(null);
         if (!pasteText.trim()) return;
 
         const lines = pasteText.split('\n');
 
-        // Regex matches question headers with optional comment marker:
-        // Examples: "1. Two Sum", "// 1. Two Sum", "# 2. Reverse", "1) Valid"
-        const headerRegex = /^\s*(\/\/|#|\/\*|\*|--)?\s*(\d+)[\.\)]\s*(.+)$/;
-
-        const headerIndices: Array<{
+        // 1. Detect Markdown numbered problem headings: "## 1. Title", "### 1. Title", "### **1. Title**"
+        const mdHeaderRegex = /^\s*#{2,6}\s+\*{0,2}(\d+)[\.\)]\s*(.+?)\s*$/;
+        const mdHeaderIndices: Array<{
             lineIndex: number;
             isCommented: boolean;
+            isMarkdown: boolean;
             id: string;
             title: string;
         }> = [];
 
         for (let i = 0; i < lines.length; i++) {
-            const match = lines[i].match(headerRegex);
+            const match = lines[i].match(mdHeaderRegex);
             if (match) {
-                headerIndices.push({
+                mdHeaderIndices.push({
                     lineIndex: i,
-                    isCommented: Boolean(match[1]), // true if prefixed with //, #, /*, etc.
-                    id: match[2],
-                    title: match[3].replace(/\*\/$/, '').trim()
+                    isCommented: false,
+                    isMarkdown: true,
+                    id: match[1],
+                    title: cleanTitle(match[2])
                 });
             }
         }
+
+        // 2. Standard numbered headings with optional comment marker:
+        // Examples: "1. Two Sum", "// 1. Two Sum", "# 2. Reverse", "1) Valid"
+        const headerRegex = /^\s*(\/\/|#|\/\*|\*|--)?\s*\*{0,2}(\d+)[\.\)]\s*(.+?)\s*$/;
+        const plainHeaderIndices: Array<{
+            lineIndex: number;
+            isCommented: boolean;
+            isMarkdown: boolean;
+            id: string;
+            title: string;
+        }> = [];
+
+        if (mdHeaderIndices.length === 0) {
+            for (let i = 0; i < lines.length; i++) {
+                const match = lines[i].match(headerRegex);
+                if (match) {
+                    plainHeaderIndices.push({
+                        lineIndex: i,
+                        isCommented: Boolean(match[1]),
+                        isMarkdown: false,
+                        id: match[2],
+                        title: cleanTitle(match[3])
+                    });
+                }
+            }
+        }
+
+        // Prefer Markdown numbered headings when present so trailing numbered lists
+        // (like "## PRACTICE INSTRUCTIONS\n1. ...") are not mixed in as tasks.
+        const headerIndices = mdHeaderIndices.length > 0 ? mdHeaderIndices : plainHeaderIndices;
 
         const validTasks: TaskItem[] = [];
         let skippedCommentedCount = 0;
@@ -84,12 +134,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 const startLine = current.lineIndex;
                 const endLine = next ? next.lineIndex : lines.length;
 
-                const blockLines = lines.slice(startLine, endLine);
-                const nonBlankLines = blockLines.filter((l) => l.trim().length > 0);
+                const rawBlockLines = lines.slice(startLine, endLine);
 
-                // A question is considered commented if:
-                // 1. Its header line starts with a comment token (//, #, /*, *), OR
-                // 2. All non-empty lines in the block start with comment tokens
+                if (current.isMarkdown) {
+                    // For Markdown headings, exclude the heading line itself and stop
+                    // before any next section heading (## STRING PROBLEMS, ## PRACTICE INSTRUCTIONS)
+                    // or horizontal rule (---)
+                    const bodyLines: string[] = [];
+                    for (let j = 1; j < rawBlockLines.length; j++) {
+                        if (isSectionBoundary(rawBlockLines[j])) {
+                            break;
+                        }
+                        bodyLines.push(rawBlockLines[j]);
+                    }
+                    const content = bodyLines.join('\n').trim() || current.title;
+
+                    validTasks.push({
+                        id: current.id,
+                        title: current.title,
+                        content,
+                        difficulty: 'Manual',
+                        isCompleted: false
+                    });
+                    continue;
+                }
+
+                // Non-markdown path: keep existing comment-ignoring behavior
+                const nonBlankLines = rawBlockLines.filter((l) => l.trim().length > 0);
                 const isEntirelyCommented =
                     nonBlankLines.length > 0 && nonBlankLines.every((l) => isCommentLine(l));
 
@@ -98,8 +169,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     continue; // SKIP commented question!
                 }
 
-                // Clean the content of any incidental inline comments at boundaries if needed
-                const content = blockLines.join('\n').trim();
+                const content = rawBlockLines.join('\n').trim();
 
                 validTasks.push({
                     id: current.id,
@@ -304,11 +374,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             </div>
                         )}
 
-                        {tasks.map((task) => {
+                        {tasks.map((task, idx) => {
                             const isActive = activeTaskId === task.id;
                             return (
                                 <div
-                                    key={task.id}
+                                    key={`${task.id}-${idx}`}
                                     onClick={() => onSelectTask(task)}
                                     className={`task-card ${isActive ? 'active' : ''}`}
                                 >
