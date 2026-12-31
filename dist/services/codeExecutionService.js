@@ -169,7 +169,7 @@ class CodeExecutionService {
                     const tempDir = (0, fs_1.mkdtempSync)((0, path_1.join)((0, os_1.tmpdir)(), 'zerog-'));
                     const filePath = (0, path_1.join)(tempDir, 'main.mjs');
                     (0, fs_1.writeFileSync)(filePath, transpiled.code);
-                    (0, child_process_1.exec)(`node "${filePath}"`, { timeout: 10000 }, (error, stdout, stderr) => {
+                    (0, child_process_1.execFile)('node', ['--no-warnings', filePath], { timeout: 10000 }, (error, stdout, stderr) => {
                         this.cleanup(tempDir);
                         if (error) {
                             resolve({ output: stdout || '', error: stderr || error.message });
@@ -200,7 +200,7 @@ class CodeExecutionService {
                 const tempDir = (0, fs_1.mkdtempSync)((0, path_1.join)((0, os_1.tmpdir)(), 'zerog-'));
                 const filePath = (0, path_1.join)(tempDir, 'main.js');
                 (0, fs_1.writeFileSync)(filePath, code);
-                (0, child_process_1.exec)(`node "${filePath}"`, { timeout: 10000 }, (error, stdout, stderr) => {
+                (0, child_process_1.execFile)('node', ['--no-warnings', filePath], { timeout: 10000 }, (error, stdout, stderr) => {
                     this.cleanup(tempDir);
                     if (error) {
                         resolve({ output: stdout || '', error: stderr || error.message });

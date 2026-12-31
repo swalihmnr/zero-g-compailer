@@ -1,4 +1,4 @@
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { writeFileSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -188,7 +188,7 @@ export class CodeExecutionService {
                     const filePath = join(tempDir, 'main.mjs');
                     writeFileSync(filePath, transpiled.code);
 
-                    exec(`node "${filePath}"`, { timeout: 10000 }, (error, stdout, stderr) => {
+                    execFile('node', ['--no-warnings', filePath], { timeout: 10000 }, (error, stdout, stderr) => {
                         this.cleanup(tempDir);
                         if (error) {
                             resolve({ output: stdout || '', error: stderr || error.message });
@@ -219,7 +219,7 @@ export class CodeExecutionService {
                 const filePath = join(tempDir, 'main.js');
                 writeFileSync(filePath, code);
 
-                exec(`node "${filePath}"`, { timeout: 10000 }, (error, stdout, stderr) => {
+                execFile('node', ['--no-warnings', filePath], { timeout: 10000 }, (error, stdout, stderr) => {
                     this.cleanup(tempDir);
                     if (error) {
                         resolve({ output: stdout || '', error: stderr || error.message });

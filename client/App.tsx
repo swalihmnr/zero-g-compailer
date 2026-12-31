@@ -7,6 +7,7 @@ import { AboutModal } from './components/AboutModal';
 import { Trash2 } from 'lucide-react';
 import { SupportedLanguage, TaskItem, TerminalEntry, RunResult } from './types';
 import { LANGUAGES, DEFAULT_TEMPLATES } from './constants';
+import { runJavaScriptInBrowser, requiresNodeRuntime } from './utils/jsRunner';
 
 export const App: React.FC = () => {
     const [language, setLanguage] = useState<SupportedLanguage>('javascript');
@@ -169,17 +170,26 @@ export const App: React.FC = () => {
         isRunningRef.current = true;
 
         try {
-            const res = await fetch('/run', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    code: currentCode,
-                    language: currentLang,
-                    visitorId: visitorIdRef.current || 'unknown'
-                })
-            });
+            let data: RunResult;
 
-            const data: RunResult = await res.json();
+            // Fast path: run pure JavaScript directly in an isolated browser Web Worker
+            // (~1–10ms, zero network latency, works offline, supports Promises/timers).
+            // Falls back to the backend server for Node-specific APIs (require, process, etc.).
+            if (currentLang === 'javascript' && !requiresNodeRuntime(currentCode)) {
+                data = await runJavaScriptInBrowser(currentCode);
+            } else {
+                const res = await fetch('/run', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        code: currentCode,
+                        language: currentLang,
+                        visitorId: visitorIdRef.current || 'unknown'
+                    })
+                });
+                data = await res.json();
+            }
+
             const newEntries: TerminalEntry[] = [];
 
             if (data.output && data.output.trim() !== '') {
@@ -243,7 +253,7 @@ export const App: React.FC = () => {
             if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
             debounceTimerRef.current = setTimeout(() => {
                 executeCode(newCode);
-            }, 900);
+            }, 350);
         }
     };
 

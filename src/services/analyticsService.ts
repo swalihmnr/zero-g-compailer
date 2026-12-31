@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
+import { appendFile, readFileSync, existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
 
 // ============================================================================
@@ -214,7 +214,9 @@ export class AnalyticsService {
 
     private safeAppend(event: AnalyticsEvent): void {
         try {
-            appendFileSync(this.logPath, JSON.stringify(event) + '\n', 'utf8');
+            appendFile(this.logPath, JSON.stringify(event) + '\n', 'utf8', () => {
+                // Non-blocking write: never delay code execution responses
+            });
         } catch (_) { /* Analytics must never crash the main app */ }
     }
 

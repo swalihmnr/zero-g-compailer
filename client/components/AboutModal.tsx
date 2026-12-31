@@ -25,7 +25,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ isOpen, onClose }) => {
                 position: 'fixed',
                 inset: 0,
                 zIndex: 9999,
-                display: 'flex',
+                display: 'flex', 
                 alignItems: 'center',
                 justifyContent: 'center',
                 backgroundColor: 'rgba(0, 0, 0, 0.65)',

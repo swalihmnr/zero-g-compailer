@@ -126,7 +126,9 @@ class AnalyticsService {
     // -------------------------------------------------------------------------
     safeAppend(event) {
         try {
-            (0, fs_1.appendFileSync)(this.logPath, JSON.stringify(event) + '\n', 'utf8');
+            (0, fs_1.appendFile)(this.logPath, JSON.stringify(event) + '\n', 'utf8', () => {
+                // Non-blocking write: never delay code execution responses
+            });
         }
         catch (_) { /* Analytics must never crash the main app */ }
     }
