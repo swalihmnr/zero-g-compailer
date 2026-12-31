@@ -4,14 +4,61 @@ import { Sidebar } from './components/Sidebar';
 import { EditorPanel } from './components/EditorPanel';
 import { TerminalPanel, OutputContent } from './components/TerminalPanel';
 import { AboutModal } from './components/AboutModal';
-import { Trash2 } from 'lucide-react';
+import { Trash2, AlertTriangle, X } from 'lucide-react';
 import { SupportedLanguage, TaskItem, TerminalEntry, RunResult } from './types';
 import { LANGUAGES, DEFAULT_TEMPLATES } from './constants';
 import { runJavaScriptInBrowser, requiresNodeRuntime } from './utils/jsRunner';
 
+const SOLUTIONS_STORAGE_KEY = 'zerog_task_solutions';
+const SCRATCH_STORAGE_KEY = 'zerog_scratch_code';
+const STORAGE_LIMIT_BYTES = 5 * 1024 * 1024; // ~5 MB typical browser localStorage quota
+const STORAGE_WARN_RATIO = 0.8; // Warn at 80% usage
+
+type StorageWarningState = {
+    level: 'warning' | 'full';
+    usedMB: string;
+    percent: number;
+    message: string;
+} | null;
+
+function getLocalStorageUsageBytes(): number {
+    try {
+        let total = 0;
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i) || '';
+            const val = localStorage.getItem(key) || '';
+            total += (key.length + val.length) * 2; // UTF-16 bytes
+        }
+        return total;
+    } catch {
+        return 0;
+    }
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { name?: string; code?: number };
+    return (
+        e.name === 'QuotaExceededError' ||
+        e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        e.code === 22 ||
+        e.code === 1014
+    );
+}
+
+function loadSavedSolutions(): Record<string, string> {
+    try {
+        const raw = localStorage.getItem(SOLUTIONS_STORAGE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
 export const App: React.FC = () => {
     const [language, setLanguage] = useState<SupportedLanguage>('javascript');
-    const [code, setCode] = useState<string>('');
     const [autoRun, setAutoRun] = useState<boolean>(() => {
         try {
             const saved = localStorage.getItem('zerog_autorun');
@@ -47,6 +94,21 @@ export const App: React.FC = () => {
             return null;
         }
     });
+    const solutionsRef = useRef<Record<string, string>>(loadSavedSolutions());
+    const [code, setCode] = useState<string>(() => {
+        try {
+            const savedActive = localStorage.getItem('zerog_active_task_id');
+            const parsedId = savedActive ? JSON.parse(savedActive) : null;
+            const solutions = loadSavedSolutions();
+            if (parsedId !== null && typeof solutions[String(parsedId)] === 'string') {
+                return solutions[String(parsedId)];
+            }
+            return localStorage.getItem(SCRATCH_STORAGE_KEY) || '';
+        } catch {
+            return '';
+        }
+    });
+    const [storageWarning, setStorageWarning] = useState<StorageWarningState>(null);
     const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
     const [isRunning, setIsRunning] = useState<boolean>(false);
     const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
@@ -60,15 +122,106 @@ export const App: React.FC = () => {
     const [isAboutOpen, setIsAboutOpen] = useState<boolean>(false);
 
     const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
+    const saveTimerRef     = useRef<NodeJS.Timeout | null>(null);
     const splitOutputRef   = useRef<HTMLDivElement>(null);
 
     // Keep live refs to avoid stale closure issues in async callbacks & timers
-    const codeRef       = useRef<string>(code);
-    codeRef.current     = code;
-    const languageRef   = useRef<SupportedLanguage>(language);
-    languageRef.current = language;
-    const isRunningRef  = useRef<boolean>(isRunning);
-    isRunningRef.current= isRunning;
+    const codeRef         = useRef<string>(code);
+    codeRef.current       = code;
+    const activeTaskIdRef = useRef<string | number | null>(activeTaskId);
+    activeTaskIdRef.current = activeTaskId;
+    const languageRef     = useRef<SupportedLanguage>(language);
+    languageRef.current   = language;
+    const isRunningRef    = useRef<boolean>(isRunning);
+    isRunningRef.current  = isRunning;
+
+    const updateStorageStatus = useCallback((quotaErrorMessage?: string) => {
+        const bytes = getLocalStorageUsageBytes();
+        const percent = Math.min(100, Math.round((bytes / STORAGE_LIMIT_BYTES) * 100));
+        const usedMB = (bytes / (1024 * 1024)).toFixed(2);
+
+        if (quotaErrorMessage || percent >= 95) {
+            setStorageWarning({
+                level: 'full',
+                usedMB,
+                percent,
+                message: quotaErrorMessage || `Local storage is almost full (${usedMB} MB / 5 MB). Clear storage to avoid browser slowdown.`
+            });
+        } else if (bytes >= STORAGE_LIMIT_BYTES * STORAGE_WARN_RATIO) {
+            setStorageWarning({
+                level: 'warning',
+                usedMB,
+                percent,
+                message: `Local storage is ${percent}% full (${usedMB} MB / 5 MB). Consider clearing old saved data.`
+            });
+        } else {
+            setStorageWarning(null);
+        }
+    }, []);
+
+    const persistCurrentSolutions = useCallback(() => {
+        try {
+            localStorage.setItem(SOLUTIONS_STORAGE_KEY, JSON.stringify(solutionsRef.current));
+            updateStorageStatus();
+        } catch (err) {
+            if (isQuotaExceededError(err)) {
+                updateStorageStatus('Local storage is full! Your latest answer could not be saved. Click "Clear Local Storage" to free up space.');
+            } else {
+                console.error('Failed to save solutions to localStorage:', err);
+            }
+        }
+    }, [updateStorageStatus]);
+
+    const scheduleSaveCode = useCallback((taskId: string | number | null, value: string) => {
+        if (taskId !== null) {
+            solutionsRef.current[String(taskId)] = value;
+        }
+        if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = setTimeout(() => {
+            if (taskId !== null) {
+                persistCurrentSolutions();
+            } else {
+                try {
+                    localStorage.setItem(SCRATCH_STORAGE_KEY, value);
+                    updateStorageStatus();
+                } catch (err) {
+                    if (isQuotaExceededError(err)) {
+                        updateStorageStatus('Local storage is full! Your latest code could not be saved. Click "Clear Local Storage" to free up space.');
+                    }
+                }
+            }
+        }, 400);
+    }, [persistCurrentSolutions, updateStorageStatus]);
+
+    const handleClearLocalStorage = useCallback(() => {
+        if (!window.confirm('Clear all saved answers and questions from local storage to free up space? Your theme preference will be kept.')) {
+            return;
+        }
+        try {
+            if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+            localStorage.removeItem(SOLUTIONS_STORAGE_KEY);
+            localStorage.removeItem(SCRATCH_STORAGE_KEY);
+            localStorage.removeItem('zerog_compiler_tasks');
+            localStorage.removeItem('zerog_active_task_id');
+            localStorage.removeItem('zerog_paste_text');
+        } catch (err) {
+            console.error('Failed to clear localStorage:', err);
+        }
+        solutionsRef.current = {};
+        setTasks([]);
+        setActiveTaskId(null);
+        setCode('');
+        setTerminalEntries([]);
+        setStorageWarning(null);
+    }, []);
+
+    // Check localStorage usage on initial mount and clean up save timer on unmount
+    useEffect(() => {
+        updateStorageStatus();
+        return () => {
+            if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+        };
+    }, [updateStorageStatus]);
 
     // Anonymous Visitor ID (Stored in localStorage, generated cleanly)
     const visitorIdRef = useRef<string>('');
@@ -135,10 +288,15 @@ export const App: React.FC = () => {
     useEffect(() => {
         try {
             localStorage.setItem('zerog_compiler_tasks', JSON.stringify(tasks));
+            updateStorageStatus();
         } catch (e) {
-            console.error('Failed to save tasks to localStorage:', e);
+            if (isQuotaExceededError(e)) {
+                updateStorageStatus('Local storage is full! Could not save tasks. Click "Clear Local Storage" to free up space.');
+            } else {
+                console.error('Failed to save tasks to localStorage:', e);
+            }
         }
-    }, [tasks]);
+    }, [tasks, updateStorageStatus]);
 
     // Persist activeTaskId in localStorage
     useEffect(() => {
@@ -244,10 +402,11 @@ export const App: React.FC = () => {
         return () => window.removeEventListener('keydown', handleKeyDown);
     }, [executeCode]);
 
-    // Handle Code Change with robust live debounce
+    // Handle Code Change with robust live debounce + debounced localStorage save
     const handleCodeChange = (newCode: string) => {
         setCode(newCode);
         codeRef.current = newCode;
+        scheduleSaveCode(activeTaskIdRef.current, newCode);
 
         if (autoRun) {
             if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -310,9 +469,29 @@ export const App: React.FC = () => {
         }
     };
 
-    // Task Selection
+    // Task Selection — saves current answer and restores previously saved answer
     const handleSelectTask = (task: TaskItem) => {
+        if (saveTimerRef.current) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+        }
+
+        // Flush the previous task's latest code before switching away
+        const prevTaskId = activeTaskIdRef.current;
+        if (prevTaskId !== null) {
+            solutionsRef.current[String(prevTaskId)] = codeRef.current;
+            persistCurrentSolutions();
+        }
+
         setActiveTaskId(task.id);
+        activeTaskIdRef.current = task.id;
+
+        const savedAnswer = solutionsRef.current[String(task.id)];
+        if (typeof savedAnswer === 'string' && savedAnswer.length > 0) {
+            setCode(savedAnswer);
+            codeRef.current = savedAnswer;
+            return;
+        }
 
         let commentSymbol = '//';
         if (language === 'python') commentSymbol = '#';
@@ -330,7 +509,10 @@ export const App: React.FC = () => {
         }
         header += `\n`;
 
+        solutionsRef.current[String(task.id)] = header;
         setCode(header);
+        codeRef.current = header;
+        persistCurrentSolutions();
     };
 
     return (
@@ -354,6 +536,65 @@ export const App: React.FC = () => {
                 isDark={isDark}
                 onToggleTheme={() => setIsDark((prev) => !prev)}
             />
+
+            {/* Storage Warning / Overload Protection Banner */}
+            {storageWarning && (
+                <div
+                    role="alert"
+                    style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        padding: '8px 16px',
+                        fontSize: '12px',
+                        fontWeight: 500,
+                        backgroundColor: storageWarning.level === 'full' ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.16)',
+                        borderBottom: `1px solid ${storageWarning.level === 'full' ? 'var(--accent-red, #ef4444)' : 'var(--accent-amber, #f59e0b)'}`,
+                        color: 'var(--text-primary)',
+                        flexShrink: 0,
+                        zIndex: 15
+                    }}
+                >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                        <AlertTriangle
+                            className="w-4 h-4 flex-shrink-0"
+                            style={{ color: storageWarning.level === 'full' ? 'var(--accent-red, #ef4444)' : 'var(--accent-amber, #f59e0b)' }}
+                        />
+                        <span>{storageWarning.message}</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                        <button
+                            onClick={handleClearLocalStorage}
+                            style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                padding: '4px 10px',
+                                borderRadius: '0.375rem',
+                                fontSize: '11px',
+                                fontWeight: 600,
+                                backgroundColor: 'var(--accent-red, #ef4444)',
+                                color: '#ffffff',
+                                cursor: 'pointer',
+                                border: 'none'
+                            }}
+                        >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Clear Local Storage</span>
+                        </button>
+                        {storageWarning.level === 'warning' && (
+                            <button
+                                onClick={() => setStorageWarning(null)}
+                                className="btn-icon"
+                                title="Dismiss warning"
+                            >
+                                <X className="w-3.5 h-3.5" />
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )}
 
             {/* Main Workspace Body */}
             <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
